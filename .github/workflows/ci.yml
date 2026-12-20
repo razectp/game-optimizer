@@ -27,6 +27,9 @@ jobs:
         run: |
           & .\installer\package.ps1
           if ($LASTEXITCODE -ne 0) { throw "package.ps1 failed with exit code $LASTEXITCODE" }
+          $wintunPin = '93b5a571724837956deeed277983b3940f7df6c9c6bc950218c6c5ca5ad918b5'
+          $wintunHash = (Get-FileHash 'wintun.dll' -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($wintunHash -ne $wintunPin) { throw "wintun.dll SHA-256 mismatch: expected $wintunPin, got $wintunHash" }
           $expected = @('game_optimizer.exe', 'game_optimizer_launcher.exe', 'wintun.dll', 'install.ps1', 'uninstall.ps1', 'icon.ico') | Sort-Object
           $stage = Get-ChildItem 'dist\GameOptimizer' -File | Select-Object -ExpandProperty Name | Sort-Object
           if (Compare-Object $expected $stage) { throw "Staging contents do not match the allowlist: $($stage -join ', ')" }
@@ -79,4 +82,3 @@ jobs:
           test -f /usr/share/applications/game-optimizer.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/game-optimizer.png
           test -f /usr/share/polkit-1/actions/org.gameoptimizer.tunnel.policy
-          test -f /usr/share/polkit-1/rules.d/50-game-optimizer-tunnel.rules

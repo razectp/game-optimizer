@@ -34,8 +34,13 @@ if (-not (Test-Path -LiteralPath $CargoToml)) {
 
 Write-Host "Building isolated package release ($Version)..."
 $WintunSource = Join-Path $Root "wintun.dll"
+$WintunSha256 = "93b5a571724837956deeed277983b3940f7df6c9c6bc950218c6c5ca5ad918b5"
 if (-not (Test-Path -LiteralPath $WintunSource -PathType Leaf)) {
     throw "Required wintun.dll is missing at $WintunSource; refusing to create an incomplete package."
+}
+$WintunHash = (Get-FileHash -LiteralPath $WintunSource -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($WintunHash -ne $WintunSha256) {
+    throw "wintun.dll SHA-256 mismatch at $WintunSource`: expected pinned $WintunSha256, got $WintunHash; refusing to package an unpinned binary."
 }
 Push-Location $Root
 try {

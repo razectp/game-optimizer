@@ -10,6 +10,14 @@ use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Absolute path to a Windows System32 executable.
+fn system32(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe)
+}
+
 /// Route manager tracking active routes injected for running games.
 #[derive(Debug, Default)]
 pub struct RouteManager {
@@ -95,7 +103,7 @@ impl RouteManager {
         args.push("metric".to_string());
         args.push("1".to_string());
 
-        let output = Command::new("route")
+        let output = Command::new(system32("route.exe"))
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -163,7 +171,7 @@ impl RouteManager {
         args.push("metric".to_string());
         args.push("1".to_string());
 
-        let output = Command::new("route")
+        let output = Command::new(system32("route.exe"))
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -294,7 +302,7 @@ fn delete_route_args(target_ip: Ipv4Addr, identity: RouteIdentity) -> Vec<String
 
 fn delete_host_route(target_ip: Ipv4Addr, identity: RouteIdentity) -> Result<(), String> {
     let args = delete_route_args(target_ip, identity);
-    let output = Command::new("route")
+    let output = Command::new(system32("route.exe"))
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()

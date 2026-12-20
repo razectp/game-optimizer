@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 
 /// WireGuard embedded tunnel configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireGuardConfig {
     /// Whether the VPS tunnel is enabled.
     #[serde(default)]
@@ -83,6 +84,31 @@ fn default_true() -> bool {
     true
 }
 
+impl std::fmt::Debug for WireGuardConfig {
+    /// Debug output redacts the private and pre-shared keys so a stray
+    /// `{:?}` in a log can never leak tunnel credentials.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WireGuardConfig")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &self.endpoint)
+            .field("private_key", &"<redacted>")
+            .field("peer_public_key", &self.peer_public_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("tunnel_ip", &self.tunnel_ip)
+            .field("tunnel_gateway", &self.tunnel_gateway)
+            .field("dns", &self.dns)
+            .field("mtu", &self.mtu)
+            .field("keepalive", &self.keepalive)
+            .field("interface_name", &self.interface_name)
+            .field("auto_route_games", &self.auto_route_games)
+            .field("custom_routes", &self.custom_routes)
+            .finish()
+    }
+}
+
 impl Default for WireGuardConfig {
     fn default() -> Self {
         Self {
@@ -109,6 +135,48 @@ impl WireGuardConfig {
         !self.endpoint.trim().is_empty()
             && !self.private_key.trim().is_empty()
             && !self.peer_public_key.trim().is_empty()
+    }
+
+    /// Strict validation for configurations about to be generated or started.
+    ///
+    /// `parse_conf` stays tolerant on import, but anything emitted by
+    /// `generate_conf` or handed to a tunnel start must pass this check:
+    /// keys must be base64 decoding to exactly 32 bytes, addresses must be
+    /// IPv4, the endpoint must be a socket address or a clean host:port,
+    /// MTU/keepalive must be in sane ranges, and no field may smuggle
+    /// CR/LF/NUL (or other control characters) into a generated config.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_key("chave privada", &self.private_key)?;
+        validate_key("chave pública da VPS", &self.peer_public_key)?;
+        if let Some(key) = &self.preshared_key {
+            validate_key("chave pré-compartilhada", key)?;
+        }
+        parse_ipv4_field("endereço IPv4 do cliente", &self.tunnel_ip)?;
+        parse_ipv4_field("gateway IPv4", &self.tunnel_gateway)?;
+        if let Some(dns) = &self.dns {
+            let dns = dns.trim();
+            // An empty DNS value means "unset" (see `generate_conf`).
+            if !dns.is_empty() {
+                reject_control_line("DNS", dns)?;
+                dns.parse::<Ipv4Addr>()
+                    .map_err(|_| "DNS do túnel inválido (esperado um IPv4).".to_string())?;
+            }
+        }
+        validate_endpoint(&self.endpoint)?;
+        if !(576..=9000).contains(&self.mtu) {
+            return Err(format!(
+                "MTU inválido ({}): esperado entre 576 e 9000.",
+                self.mtu
+            ));
+        }
+        if self.keepalive > 3600 {
+            return Err(format!(
+                "PersistentKeepalive inválido ({}): esperado no máximo 3600.",
+                self.keepalive
+            ));
+        }
+        reject_control_line("nome da interface", self.interface_name.trim())?;
+        Ok(())
     }
 
     /// Resolves the endpoint host to an IPv4 address.
@@ -140,10 +208,14 @@ impl WireGuardConfig {
 
     /// Generate a standard WireGuard `.conf` payload.
     ///
+    /// Fails when the configuration does not pass [`Self::validate`], so an
+    /// invalid or line-injecting value is never emitted into a `.conf` file.
+    ///
     /// NOTE: We deliberately do NOT set `AllowedIPs = 0.0.0.0/0` without `Table = off`!
     /// By specifying the tunnel gateway subnet in `AllowedIPs` and keeping standard routing,
     /// normal PC traffic is NEVER redirected, preserving complete isolation.
-    pub fn generate_conf(&self) -> String {
+    pub fn generate_conf(&self) -> Result<String, String> {
+        self.validate()?;
         let mut conf = String::new();
         conf.push_str("[Interface]\n");
         conf.push_str(&format!("PrivateKey = {}\n", self.private_key.trim()));
@@ -170,7 +242,7 @@ impl WireGuardConfig {
             conf.push_str(&format!("PersistentKeepalive = {}\n", self.keepalive));
         }
 
-        conf
+        Ok(conf)
     }
 
     /// Write configuration to disk (e.g. for WireGuard CLI / Service).
@@ -179,11 +251,8 @@ impl WireGuardConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let content = self.generate_conf();
-        #[cfg(unix)]
+        let content = self.generate_conf().map_err(std::io::Error::other)?;
         crate::config::atomic_write(&path, content.as_bytes()).map_err(std::io::Error::other)?;
-        #[cfg(not(unix))]
-        fs::write(&path, content)?;
         Ok(path)
     }
 
@@ -287,6 +356,83 @@ impl WireGuardConfig {
 
         ping_ipv4(ip, timeout)
     }
+}
+
+fn reject_control_line(field: &str, value: &str) -> Result<(), String> {
+    if value
+        .chars()
+        .any(|ch| ch == '\r' || ch == '\n' || ch == '\0' || ch.is_control())
+    {
+        return Err(format!(
+            "Campo {field} contém CR/LF/NUL ou caracteres de controle inválidos."
+        ));
+    }
+    Ok(())
+}
+
+fn validate_key(label: &str, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    reject_control_line(label, key)?;
+    let decoded = STANDARD
+        .decode(key)
+        .map_err(|_| format!("{label} do WireGuard inválida (esperados 32 bytes em Base64)."))?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "{label} do WireGuard inválida (decodifica para {} bytes, esperados 32).",
+            decoded.len()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_ipv4_field(label: &str, value: &str) -> Result<Ipv4Addr, String> {
+    let value = value.trim();
+    reject_control_line(label, value)?;
+    value
+        .parse::<Ipv4Addr>()
+        .map_err(|_| format!("{label} inválido (esperado um IPv4)."))
+}
+
+fn validate_endpoint(raw: &str) -> Result<(), String> {
+    let endpoint = raw.trim();
+    if endpoint.is_empty() {
+        return Err("Endpoint WireGuard vazio.".into());
+    }
+    if endpoint
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("Endpoint WireGuard inválido: não pode conter espaços ou controles.".into());
+    }
+    if endpoint.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    // Hostname form: host:port with a clean hostname (or IPv4 host).
+    let Some((host, port)) = endpoint.rsplit_once(':') else {
+        return Err("Endpoint WireGuard inválido (esperado host:porta).".into());
+    };
+    if host.is_empty() || port.parse::<u16>().map_or(true, |port| port == 0) {
+        return Err("Endpoint WireGuard inválido (esperado host:porta).".into());
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Ok(());
+    }
+    if host.len() > 253 {
+        return Err("Endpoint WireGuard inválido (hostname longo demais).".into());
+    }
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return Err("Endpoint WireGuard inválido (hostname inválido).".into());
+        }
+    }
+    Ok(())
 }
 
 /// Send an ICMP echo ping to an IPv4 address and return latency in milliseconds.
@@ -395,18 +541,20 @@ mod tests {
 
     #[test]
     fn conf_generation_includes_table_off() {
+        let client_priv = STANDARD.encode([1u8; 32]);
+        let server_pub = STANDARD.encode([2u8; 32]);
         let cfg = WireGuardConfig {
             endpoint: "198.51.100.1:51820".into(),
-            private_key: "CLIENT_PRIV".into(),
-            peer_public_key: "SERVER_PUB".into(),
+            private_key: client_priv.clone(),
+            peer_public_key: server_pub.clone(),
             tunnel_ip: "10.0.0.2".into(),
             ..WireGuardConfig::default()
         };
 
-        let conf = cfg.generate_conf();
+        let conf = cfg.generate_conf().expect("config validada");
         assert!(conf.contains("Table = off"));
-        assert!(conf.contains("PrivateKey = CLIENT_PRIV"));
-        assert!(conf.contains("PublicKey = SERVER_PUB"));
+        assert!(conf.contains(&format!("PrivateKey = {client_priv}")));
+        assert!(conf.contains(&format!("PublicKey = {server_pub}")));
         assert!(conf.contains("Address = 10.0.0.2/24"));
     }
 
@@ -424,15 +572,15 @@ mod tests {
         let conf_text = r#"
             # Client configuration
             [Interface]
-            PrivateKey = aGVsbG9fd2lyZWd1YXJkX3ByaXZhdGVfa2V5X2Jhc2U2NA==
+            PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
             Address = 10.8.0.5/24
             DNS = 1.1.1.1, 8.8.8.8
             MTU = 1380
 
             [Peer]
-            PublicKey = c2VydmVyX3B1YmxpY19rZXlfYmFzZTY0X2Zvcl90ZXN0aW5n=
+            PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
             Endpoint = 203.0.113.50:51820
-            PresharedKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            PresharedKey = AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=
             AllowedIPs = 0.0.0.0/0
             PersistentKeepalive = 30
         "#;
@@ -441,11 +589,11 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(
             cfg.private_key,
-            "aGVsbG9fd2lyZWd1YXJkX3ByaXZhdGVfa2V5X2Jhc2U2NA=="
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
         );
         assert_eq!(
             cfg.peer_public_key,
-            "c2VydmVyX3B1YmxpY19rZXlfYmFzZTY0X2Zvcl90ZXN0aW5n="
+            "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
         );
         assert_eq!(cfg.endpoint, "203.0.113.50:51820");
         assert_eq!(cfg.tunnel_ip, "10.8.0.5");
@@ -455,9 +603,12 @@ mod tests {
         assert_eq!(cfg.keepalive, 30);
         assert_eq!(
             cfg.preshared_key.as_deref(),
-            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+            Some("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=")
         );
-        assert!(cfg.generate_conf().contains("PresharedKey = "));
+        assert!(cfg
+            .generate_conf()
+            .expect("config validada")
+            .contains("PresharedKey = "));
     }
 
     #[test]

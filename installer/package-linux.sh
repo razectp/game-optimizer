@@ -46,8 +46,6 @@ install -Dm644 "$project/assets/game-optimizer-icon.png" \
     "$stage/usr/share/icons/hicolor/256x256/apps/game-optimizer.png"
 install -Dm644 "$project/installer/linux/org.gameoptimizer.tunnel.policy" \
     "$stage/usr/share/polkit-1/actions/org.gameoptimizer.tunnel.policy"
-install -Dm644 "$project/installer/linux/50-game-optimizer-tunnel.rules" \
-    "$stage/usr/share/polkit-1/rules.d/50-game-optimizer-tunnel.rules"
 
 installed_size=$(du -sk "$stage" | cut -f1)
 cat >"$stage/DEBIAN/control" <<CONTROL

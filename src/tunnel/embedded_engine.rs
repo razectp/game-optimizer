@@ -19,6 +19,14 @@ use boringtun::noise::{Tunn, TunnResult};
 
 use crate::tunnel::wireguard::WireGuardConfig;
 
+/// Absolute path to a Windows System32 executable.
+fn system32(exe: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe)
+}
+
 /// Handle for a running embedded WireGuard tunnel.
 pub struct EmbeddedTunnelHandle {
     stop_flag: Arc<AtomicBool>,
@@ -188,7 +196,7 @@ pub fn start_embedded_tunnel(config: &WireGuardConfig) -> Result<EmbeddedTunnelH
         .unwrap_or(Ipv4Addr::new(10, 8, 0, 2));
 
     // netsh interface ipv4 set address name=GameOptimizerTun source=static address=10.8.0.2 mask=255.255.255.0
-    let _ = Command::new("netsh")
+    let _ = Command::new(system32("netsh.exe"))
         .args([
             "interface",
             "ipv4",
@@ -203,7 +211,7 @@ pub fn start_embedded_tunnel(config: &WireGuardConfig) -> Result<EmbeddedTunnelH
         .output();
 
     // Configure MTU
-    let _ = Command::new("netsh")
+    let _ = Command::new(system32("netsh.exe"))
         .args([
             "interface",
             "ipv4",
@@ -447,10 +455,6 @@ fn find_wintun_dll() -> Result<PathBuf, String> {
                 return Ok(p);
             }
         }
-    }
-    let local = Path::new("wintun.dll");
-    if local.exists() {
-        return Ok(local.to_path_buf());
     }
     let warp = Path::new("C:\\Program Files\\Cloudflare\\Cloudflare WARP\\wintun.dll");
     if warp.exists() {

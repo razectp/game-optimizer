@@ -95,7 +95,6 @@ jobs:
           test -f /usr/share/applications/game-optimizer.desktop
           test -f /usr/share/icons/hicolor/256x256/apps/game-optimizer.png
           test -f /usr/share/polkit-1/actions/org.gameoptimizer.tunnel.policy
-          test -f /usr/share/polkit-1/rules.d/50-game-optimizer-tunnel.rules
 
       - name: Stage Linux installer script
         run: install -m 0755 installer/install-linux.sh dist/install-linux.sh

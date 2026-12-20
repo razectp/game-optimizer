@@ -134,7 +134,8 @@ pub struct OptimizeReport {
     pub contracts: Vec<GameContract>,
     /// Actions planned for this pass.
     pub actions: Vec<OptimizeAction>,
-    /// Results after apply (empty on dry-run / scan).
+    /// Results after apply; refused out-of-allowlist actions also land here
+    /// as failures (otherwise empty on dry-run / scan).
     pub results: Vec<ActionResult>,
     /// Whether mutations were skipped.
     pub dry_run: bool,
@@ -250,32 +251,54 @@ pub fn optimize_system(request: &OptimizeRequest) -> OptimizeReport {
         win_process::logical_processor_count(),
     );
     #[cfg(not(target_os = "linux"))]
-    let actions = plan_actions(&request.config, &contracts, &processes);
+    let planned_actions = plan_actions(&request.config, &contracts, &processes);
     #[cfg(target_os = "linux")]
-    let actions: Vec<OptimizeAction> = Vec::new();
+    let planned_actions: Vec<OptimizeAction> = Vec::new();
 
     let game_pids: std::collections::BTreeSet<u32> = games.iter().map(|g| g.pid).collect();
-    for action in &actions {
-        if action.targets_game() {
-            assert!(
+    let mut actions = Vec::with_capacity(planned_actions.len());
+    let mut results = Vec::new();
+    for action in planned_actions {
+        let (allowed, refusal) = if action.targets_game() {
+            debug_assert!(
                 game_pids.contains(&action.pid()),
                 "refusing non-game target for game action pid={}",
                 action.pid()
             );
+            (
+                game_pids.contains(&action.pid()),
+                format!(
+                    "refusing non-game target for game action pid={}",
+                    action.pid()
+                ),
+            )
         } else {
-            assert!(
+            debug_assert!(
                 !game_pids.contains(&action.pid()),
                 "refusing to trim game via non-game path pid={}",
                 action.pid()
             );
+            (
+                !game_pids.contains(&action.pid()),
+                format!(
+                    "refusing to trim game via non-game path pid={}",
+                    action.pid()
+                ),
+            )
+        };
+        if allowed {
+            actions.push(action);
+        } else {
+            results.push(ActionResult {
+                ok: false,
+                detail: refusal,
+            });
         }
     }
 
-    let results = if request.dry_run {
-        Vec::new()
-    } else {
-        actions.iter().map(win_process::apply_action).collect()
-    };
+    if !request.dry_run {
+        results.extend(actions.iter().map(win_process::apply_action));
+    }
 
     OptimizeReport {
         games,

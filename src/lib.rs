@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 pub mod autostart;
+/// Limpeza de cache — módulo interno ainda não conectado à GUI.
 pub mod cache;
 pub mod config;
 pub mod contract;
@@ -17,8 +18,10 @@ mod linux_install;
 pub mod macros;
 pub mod optimize;
 pub mod report;
+/// Assistente de primeira execução — módulo interno ainda não conectado à GUI.
 pub mod setup_wizard;
 pub mod tunnel;
+/// Verificação de atualizações — módulo interno ainda não conectado à GUI.
 pub mod update;
 pub mod win_window;
 

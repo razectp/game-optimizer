@@ -76,11 +76,22 @@ fn curl_get(url: &str) -> anyhow::Result<String> {
         .map_err(|err| anyhow::anyhow!("curl output was not UTF-8: {err}"))
 }
 
-fn curl_bin() -> &'static str {
-    if cfg!(windows) {
-        "curl.exe"
-    } else {
-        "curl"
+#[cfg(windows)]
+fn system32(exe: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(exe)
+}
+
+fn curl_bin() -> PathBuf {
+    #[cfg(windows)]
+    {
+        system32("curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("curl")
     }
 }
 

@@ -30,6 +30,9 @@ const PROBE_RULE: &str = "10001";
 const OUTER_RULE: &str = "9999";
 const TICK: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(5);
+/// Continuous gateway-ping failures must last this long before the tunnel is
+/// considered unhealthy, avoiding route flaps on transient ICMP loss.
+const GATEWAY_PING_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PROFILE_BYTES: usize = 4096;
 const MAX_GAME_PROCESSES: usize = 128;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -170,7 +173,7 @@ impl HelperProcess {
                 .arg(crate::linux_install::TUNNEL_HELPER);
             pkexec
         } else {
-            let mut pkexec = Command::new("pkexec");
+            let mut pkexec = Command::new("/usr/bin/pkexec");
             pkexec
                 .arg("--disable-internal-agent")
                 .arg(executable)
@@ -519,12 +522,13 @@ struct LinuxTunnel {
     started: Instant,
     last_probe: Option<Instant>,
     gateway_ping_worked: bool,
-    missed_gateway_pings: u8,
+    first_gateway_ping_failure: Option<Instant>,
     routing: bool,
 }
 
 impl LinuxTunnel {
     fn start(config: &WireGuardConfig) -> Result<Self, String> {
+        config.validate()?;
         let uid = env::var("PKEXEC_UID")
             .or_else(|_| env::var("SUDO_UID"))
             .ok()
@@ -586,7 +590,7 @@ impl LinuxTunnel {
             started: Instant::now(),
             last_probe: None,
             gateway_ping_worked: false,
-            missed_gateway_pings: 0,
+            first_gateway_ping_failure: None,
             routing: false,
         };
 
@@ -736,9 +740,9 @@ impl LinuxTunnel {
             );
             if probe.is_ok() {
                 self.gateway_ping_worked = true;
-                self.missed_gateway_pings = 0;
+                self.first_gateway_ping_failure = None;
             } else {
-                self.missed_gateway_pings = self.missed_gateway_pings.saturating_add(1);
+                self.first_gateway_ping_failure.get_or_insert(now);
             }
         }
         let device = WgSocket::connect()
@@ -753,8 +757,12 @@ impl LinuxTunnel {
             let timestamp = peer.last_handshake_time.as_secs();
             timestamp > 0 && unix_now.abs_diff(timestamp) < 180
         });
-        let healthy =
-            has_recent_handshake && (!self.gateway_ping_worked || self.missed_gateway_pings < 3);
+        let healthy = gateway_ping_healthy(
+            has_recent_handshake,
+            self.gateway_ping_worked,
+            self.first_gateway_ping_failure,
+            now,
+        );
         if healthy || self.routing {
             // The kernel expires the diversion after eight seconds if the app stops refreshing it.
             let mut rules = format!("flush set ip {TABLE} ready\n");
@@ -826,8 +834,43 @@ fn policy_rule(action: &str, priority: &str, selector: &[&str]) -> Result<(), St
     run("ip", &args).map(|_| ())
 }
 
+/// Whether continuous gateway-ping failures have lasted the full window.
+fn gateway_ping_failure_sustained(first_failure: Option<Instant>, now: Instant) -> bool {
+    first_failure.is_some_and(|first| now.duration_since(first) >= GATEWAY_PING_FAILURE_WINDOW)
+}
+
+/// Tunnel health from the WireGuard handshake and gateway-ping hysteresis.
+/// A fresh handshake is always required; ping loss only degrades the tunnel
+/// after `GATEWAY_PING_FAILURE_WINDOW` of continuous failures, and only if
+/// ping replies have worked at least once (ICMP may be blocked outright).
+fn gateway_ping_healthy(
+    has_recent_handshake: bool,
+    gateway_ping_worked: bool,
+    first_gateway_ping_failure: Option<Instant>,
+    now: Instant,
+) -> bool {
+    has_recent_handshake
+        && (!gateway_ping_worked
+            || !gateway_ping_failure_sustained(first_gateway_ping_failure, now))
+}
+
+/// Absolute paths (Ubuntu merged-usr) for tools run by the root helper, so a
+/// poisoned PATH cannot redirect privileged command execution.
+fn absolute_tool(tool: &str) -> &str {
+    match tool {
+        "nft" => "/usr/sbin/nft",
+        "ip" => "/usr/bin/ip",
+        "sysctl" => "/usr/sbin/sysctl",
+        "ss" => "/usr/bin/ss",
+        "nmcli" => "/usr/bin/nmcli",
+        "systemctl" => "/usr/bin/systemctl",
+        "ping" => "/usr/bin/ping",
+        other => other,
+    }
+}
+
 pub(super) fn run(tool: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(tool)
+    let output = Command::new(absolute_tool(tool))
         .args(args)
         .output()
         .map_err(|e| format!("Falha ao executar {tool}: {e}"))?;
@@ -841,7 +884,7 @@ pub(super) fn run(tool: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn run_with_input(tool: &str, args: &[&str], input: &str) -> Result<(), String> {
-    let mut child = Command::new(tool)
+    let mut child = Command::new(absolute_tool(tool))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -1063,5 +1106,61 @@ mod tests {
     fn wireguard_keys_cannot_inject_configuration_lines() {
         assert!(decode_key(&format!("{}=", "A".repeat(43)), "privada").is_ok());
         assert!(decode_key(&format!("{}\n=", "A".repeat(42)), "privada").is_err());
+    }
+
+    #[test]
+    fn privileged_tools_use_absolute_paths() {
+        assert_eq!(absolute_tool("nft"), "/usr/sbin/nft");
+        assert_eq!(absolute_tool("ip"), "/usr/bin/ip");
+        assert_eq!(absolute_tool("sysctl"), "/usr/sbin/sysctl");
+        assert_eq!(absolute_tool("ss"), "/usr/bin/ss");
+        assert_eq!(absolute_tool("nmcli"), "/usr/bin/nmcli");
+        assert_eq!(absolute_tool("systemctl"), "/usr/bin/systemctl");
+        assert_eq!(absolute_tool("ping"), "/usr/bin/ping");
+        assert_eq!(absolute_tool("custom-tool"), "custom-tool");
+    }
+
+    #[test]
+    fn gateway_ping_loss_must_be_sustained_for_the_full_window() {
+        let start = Instant::now();
+        let first_failure = Some(start);
+        // Transient ICMP loss well inside the window does not flap the tunnel.
+        assert!(gateway_ping_healthy(true, true, first_failure, start));
+        assert!(gateway_ping_healthy(
+            true,
+            true,
+            first_failure,
+            start + Duration::from_secs(59),
+        ));
+        // Only a full window of continuous failures degrades it.
+        assert!(!gateway_ping_healthy(
+            true,
+            true,
+            first_failure,
+            start + GATEWAY_PING_FAILURE_WINDOW,
+        ));
+    }
+
+    #[test]
+    fn gateway_ping_success_and_handshake_gate_health() {
+        let start = Instant::now();
+        // Success clears the failure record, so the window restarts from None.
+        assert!(gateway_ping_healthy(true, true, None, start));
+        // A stale handshake is unhealthy regardless of ping state.
+        assert!(!gateway_ping_healthy(false, true, None, start));
+        assert!(!gateway_ping_healthy(
+            false,
+            true,
+            Some(start),
+            start + Duration::from_secs(3600),
+        ));
+        // If ICMP never worked, sustained loss alone does not degrade a
+        // tunnel with a fresh handshake (replies may simply be blocked).
+        assert!(gateway_ping_healthy(
+            true,
+            false,
+            Some(start),
+            start + Duration::from_secs(3600),
+        ));
     }
 }
