@@ -27,9 +27,9 @@ use crate::autostart;
 use crate::config::AppConfig;
 use crate::detect::RunningProcessInfo;
 use crate::macros::{
-    key_display_label, GameMacroProfile, MacroExecutionMode, MacroInstanceStatus, MacroManager,
-    MacroRule, DEFAULT_CYCLE_INTERVAL_MS, DEFAULT_MACRO_HOLD_MS, DEFAULT_MACRO_INTERVAL_MS,
-    MAX_MACRO_INTERVAL_MS, MIN_MACRO_INTERVAL_MS, SUPPORTED_KEYS,
+    instance_profile_key, key_display_label, GameMacroProfile, MacroExecutionMode,
+    MacroInstanceStatus, MacroManager, MacroRule, DEFAULT_CYCLE_INTERVAL_MS, DEFAULT_MACRO_HOLD_MS,
+    DEFAULT_MACRO_INTERVAL_MS, MAX_MACRO_INTERVAL_MS, MIN_MACRO_INTERVAL_MS, SUPPORTED_KEYS,
 };
 use crate::optimize::{optimize_system, OptimizeReport, OptimizeRequest};
 use crate::report::format_mib;
@@ -82,20 +82,98 @@ fn narrow_layout(width: f32) -> bool {
     width < 760.0
 }
 
-fn macro_profile_key(normalized_name: &str, window_title: Option<&str>, pid: u32) -> String {
-    let norm = normalized_name.trim().to_ascii_lowercase();
-    if let Some(t) = window_title {
-        let trimmed = t.trim();
-        if !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case(normalized_name)
-            && !trimmed.eq_ignore_ascii_case(&norm)
-            && !trimmed.eq_ignore_ascii_case(&format!("{normalized_name}.exe"))
-            && !trimmed.eq_ignore_ascii_case(&format!("{norm}.exe"))
-        {
-            return format!("{norm}::{trimmed}");
-        }
+/// Short, human-readable fingerprint for a base64 key.
+fn short_key_fingerprint(key: &str) -> String {
+    let trimmed = key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.is_empty() {
+        return "não definida".to_string();
     }
-    format!("{norm}#pid:{pid}")
+    if chars.len() <= 12 {
+        return trimmed.to_string();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// Minimal persistent log for tunnel activity, next to the user config.
+fn tunnel_log_path() -> PathBuf {
+    AppConfig::user_config_path()
+        .parent()
+        .map(|dir| dir.join("game-optimizer.log"))
+        .unwrap_or_else(|| PathBuf::from("game-optimizer.log"))
+}
+
+/// Append one line to the tunnel log. IO failures are intentionally ignored:
+/// logging must never take the app down.
+fn append_tunnel_log(line: &str) {
+    use std::io::Write as _;
+
+    let path = tunnel_log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    let _ = writeln!(file, "{} {line}", iso_timestamp_now());
+}
+
+/// Simple ISO-8601 UTC timestamp (no timezone crate is available).
+fn iso_timestamp_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+/// Convert days since 1970-01-01 to a civil `(year, month, day)`
+/// (Howard Hinnant's `civil_from_days` algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if month <= 2 { year + 1 } else { year },
+        month as u32,
+        day as u32,
+    )
+}
+
+fn tunnel_log_relevant(line: &str) -> bool {
+    line.contains("[Túnel")
+        || line.starts_with("Ping VPS:")
+        || line.starts_with("Aviso ping VPS:")
+        || line.starts_with("Testando ping para o endpoint da VPS")
+}
+
+fn tunnel_health_label(health: TunnelHealth) -> &'static str {
+    match health {
+        TunnelHealth::Idle => "Idle",
+        TunnelHealth::Connecting => "Connecting",
+        TunnelHealth::Healthy => "Healthy",
+        TunnelHealth::Degraded => "Degraded",
+    }
 }
 
 fn contain_list_scroll(ui: &egui::Ui, viewport: egui::Rect) {
@@ -364,6 +442,8 @@ struct GuiApp {
     new_never_trim_input: String,
     show_paste_conf: bool,
     paste_conf_text: String,
+    pending_import: Option<WireGuardConfig>,
+    pending_import_file: Option<String>,
     show_wg_private_key: bool,
     tunnel_modal_notice: Option<(Color32, String)>,
     macro_statuses: Vec<MacroInstanceStatus>,
@@ -391,6 +471,7 @@ struct GuiApp {
     hidden_to_tray: bool,
     ui_tx: Sender<UiCmd>,
     worker_rx: Receiver<WorkerMsg>,
+    worker_handle: Option<thread::JoinHandle<()>>,
     #[cfg(windows)]
     tray_rx: Receiver<AppTrayEvent>,
     geometry_dirty_at: Option<Instant>,
@@ -458,7 +539,7 @@ impl GuiApp {
         let (ui_tx, ui_rx) = mpsc::channel::<UiCmd>();
         let (worker_tx, worker_rx) = mpsc::channel::<WorkerMsg>();
         let watch_flag = Arc::new(AtomicBool::new(false));
-        spawn_worker(
+        let worker_handle = spawn_worker(
             config_path.clone(),
             initial_cfg.clone(),
             config_valid,
@@ -493,6 +574,8 @@ impl GuiApp {
             new_never_trim_input: String::new(),
             show_paste_conf: false,
             paste_conf_text: String::new(),
+            pending_import: None,
+            pending_import_file: None,
             show_wg_private_key: false,
             tunnel_modal_notice: None,
             macro_statuses: Vec::new(),
@@ -518,6 +601,7 @@ impl GuiApp {
             hidden_to_tray,
             ui_tx,
             worker_rx,
+            worker_handle: Some(worker_handle),
             #[cfg(windows)]
             tray_rx,
             geometry_dirty_at: None,
@@ -640,20 +724,18 @@ impl GuiApp {
         {
             match std::fs::read_to_string(&file_path) {
                 Ok(content) => match WireGuardConfig::parse_conf(&content) {
-                    Ok(mut parsed) => {
-                        parsed.enabled = true;
-                        self.wireguard_cfg = parsed;
+                    Ok(parsed) => {
                         let file_name = file_path
                             .file_name()
-                            .map(|s| s.to_string_lossy())
+                            .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
+                        self.pending_import = Some(parsed);
+                        self.pending_import_file = Some(file_name.clone());
                         let msg = format!(
-                            "Configuração WireGuard reimportada com sucesso de '{file_name}'."
+                            "Arquivo '{file_name}' lido. Revise o resumo e confirme para importar e ativar."
                         );
-                        self.tunnel_modal_notice = Some((OK, msg.clone()));
+                        self.tunnel_modal_notice = Some((ACCENT, msg.clone()));
                         self.push_log(msg);
-                        self.commit_wireguard_config();
-                        let _ = self.ui_tx.send(UiCmd::Scan);
                     }
                     Err(err) => {
                         let msg = format!("Erro ao processar arquivo .conf: {err}");
@@ -667,6 +749,114 @@ impl GuiApp {
                     self.push_log(msg);
                 }
             }
+        }
+    }
+
+    fn confirm_pending_import(&mut self) {
+        let Some(mut parsed) = self.pending_import.take() else {
+            return;
+        };
+        let file_name = self.pending_import_file.take().unwrap_or_default();
+        parsed.enabled = true;
+        self.wireguard_cfg = parsed;
+        let msg = if file_name.is_empty() {
+            "Configuração WireGuard importada e ativada.".to_string()
+        } else {
+            format!("Configuração WireGuard importada e ativada de '{file_name}'.")
+        };
+        self.tunnel_modal_notice = Some((OK, msg.clone()));
+        self.push_log(msg);
+        self.commit_wireguard_config();
+        let _ = self.ui_tx.send(UiCmd::Scan);
+    }
+
+    fn cancel_pending_import(&mut self) {
+        if self.pending_import.take().is_some() {
+            self.push_log("Importação de configuração WireGuard cancelada.");
+        }
+        self.pending_import_file = None;
+    }
+
+    fn draw_import_confirm(&mut self, ctx: &egui::Context) {
+        let Some(parsed) = self.pending_import.clone() else {
+            return;
+        };
+        let file_name = self.pending_import_file.clone().unwrap_or_default();
+        let endpoint = if parsed.endpoint.trim().is_empty() {
+            "não definido".to_string()
+        } else {
+            parsed.endpoint.clone()
+        };
+        let client_ip = if parsed.tunnel_ip.trim().is_empty() {
+            "não definido".to_string()
+        } else {
+            parsed.tunnel_ip.clone()
+        };
+        let peer_key = short_key_fingerprint(&parsed.peer_public_key);
+
+        let mut apply = false;
+        let mut cancel = false;
+        let (closed, ()) = show_centered_modal(
+            ctx,
+            "import-wireguard-confirm",
+            "Confirmar importação WireGuard",
+            Some("Revise os dados antes de aplicar"),
+            Vec2::new(540.0, 380.0),
+            true,
+            true,
+            |ui| {
+                if !file_name.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Arquivo: {file_name}"))
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                }
+                egui::Grid::new("import-confirm-grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Endpoint:").color(MUTED));
+                        ui.label(RichText::new(endpoint.clone()).color(TEXT).strong());
+                        ui.end_row();
+
+                        ui.label(RichText::new("IP do cliente:").color(MUTED));
+                        ui.label(RichText::new(client_ip.clone()).color(TEXT).strong());
+                        ui.end_row();
+
+                        ui.label(RichText::new("Chave pública do peer:").color(MUTED));
+                        ui.label(
+                            RichText::new(peer_key.clone())
+                                .color(TUNNEL_COLOR)
+                                .monospace(),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Importar substitui a configuração atual do túnel e o ativa imediatamente.",
+                    )
+                    .color(WARN)
+                    .size(11.5),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Importar e ativar", None, 12.5).clicked() {
+                        apply = true;
+                    }
+                    if secondary_button(ui, RichText::new("Cancelar").color(MUTED), None).clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            },
+        );
+        if apply {
+            self.confirm_pending_import();
+        } else if cancel || closed {
+            self.cancel_pending_import();
         }
     }
 
@@ -727,6 +917,33 @@ impl GuiApp {
         }
     }
 
+    /// Join the worker thread only once it has finished, so the UI never blocks.
+    /// A panicked worker is reported instead of leaving a zombie app behind.
+    fn join_worker_if_finished(&mut self) {
+        if !self
+            .worker_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+        {
+            return;
+        }
+        let Some(handle) = self.worker_handle.take() else {
+            return;
+        };
+        if let Err(payload) = handle.join() {
+            let reason = if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "motivo desconhecido".to_string()
+            };
+            self.push_log(format!(
+                "Worker encerrou inesperadamente (panic: {reason}). A janela continua aberta, mas otimizações, macros e túnel podem estar parados; reinicie o aplicativo."
+            ));
+        }
+    }
+
     fn poll_worker(&mut self) {
         loop {
             let msg = match self.worker_rx.try_recv() {
@@ -734,6 +951,7 @@ impl GuiApp {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.worker_stopped = true;
+                    self.join_worker_if_finished();
                     break;
                 }
             };
@@ -745,6 +963,9 @@ impl GuiApp {
                     self.report = Some(report);
                 }
                 WorkerMsg::Log(line) => {
+                    if tunnel_log_relevant(&line) {
+                        append_tunnel_log(&line);
+                    }
                     if line.starts_with("Ping VPS:")
                         || line.starts_with("Configuração salva no perfil.")
                     {
@@ -760,6 +981,20 @@ impl GuiApp {
                     self.watching = active;
                 }
                 WorkerMsg::Tunnel(status) => {
+                    let previous = self.tunnel_status.as_ref().map(|s| s.health);
+                    if previous != Some(status.health) {
+                        let transition = match previous {
+                            Some(prev) => format!(
+                                "Saúde do túnel: {} -> {}",
+                                tunnel_health_label(prev),
+                                tunnel_health_label(status.health)
+                            ),
+                            None => {
+                                format!("Saúde do túnel: {}", tunnel_health_label(status.health))
+                            }
+                        };
+                        append_tunnel_log(&format!("{transition} ({})", status.message));
+                    }
                     #[cfg(target_os = "linux")]
                     if status
                         .message
@@ -878,18 +1113,51 @@ impl GuiApp {
     fn game_count(&self) -> usize {
         self.report.as_ref().map(|r| r.games.len()).unwrap_or(0)
     }
+
+    /// Copy the current viewport geometry into the config snapshot and mark it
+    /// dirty for the debounced save. Returns `true` when something changed.
+    fn sync_window_geometry(&mut self, viewport: &egui::ViewportInfo) -> bool {
+        let (Some(rect), Some(maximized)) = (viewport.inner_rect, viewport.maximized) else {
+            return false;
+        };
+        let size = rect.size();
+        let (width, height) = (
+            size.x.round().max(0.0) as u32,
+            size.y.round().max(0.0) as u32,
+        );
+        if (maximized || (width >= 640 && height >= 420))
+            && ((!maximized
+                && (self.app_config.gui.window_width != width
+                    || self.app_config.gui.window_height != height))
+                || self.app_config.gui.window_maximized != maximized)
+        {
+            if !maximized {
+                self.app_config.gui.window_width = width;
+                self.app_config.gui.window_height = height;
+            }
+            self.app_config.gui.window_maximized = maximized;
+            self.geometry_dirty_at = Some(Instant::now());
+            return true;
+        }
+        false
+    }
 }
 
 impl App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         self.poll_worker();
+        if self.worker_stopped {
+            self.join_worker_if_finished();
+        }
         #[cfg(windows)]
         self.poll_tray(ctx);
         #[cfg(target_os = "linux")]
         let restored = self.poll_linux_tray(ctx);
         if self.exiting && self.worker_stopped {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            ctx.request_repaint();
+            if self.worker_handle.is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
             return;
         }
 
@@ -902,26 +1170,7 @@ impl App for GuiApp {
             }
             self.was_minimized = minimized;
         }
-        if let (Some(rect), Some(maximized)) = (viewport.inner_rect, viewport.maximized) {
-            let size = rect.size();
-            let (width, height) = (
-                size.x.round().max(0.0) as u32,
-                size.y.round().max(0.0) as u32,
-            );
-            if (maximized || (width >= 640 && height >= 420))
-                && ((!maximized
-                    && (self.app_config.gui.window_width != width
-                        || self.app_config.gui.window_height != height))
-                    || self.app_config.gui.window_maximized != maximized)
-            {
-                if !maximized {
-                    self.app_config.gui.window_width = width;
-                    self.app_config.gui.window_height = height;
-                }
-                self.app_config.gui.window_maximized = maximized;
-                self.geometry_dirty_at = Some(Instant::now());
-            }
-        }
+        self.sync_window_geometry(&viewport);
         if self
             .geometry_dirty_at
             .is_some_and(|at| debounce_elapsed(at, Instant::now(), Duration::from_millis(450)))
@@ -948,6 +1197,13 @@ impl App for GuiApp {
                 self.push_log("Na bandeja do sistema. Clique no ícone para reabrir.");
                 self.start_minimized_hint = true;
             }
+        }
+
+        if self.exiting {
+            // Flush the current geometry immediately: the 450 ms debounce may
+            // never fire before shutdown, losing the last window size.
+            self.sync_window_geometry(&viewport);
+            self.geometry_dirty_at = None;
         }
 
         if self.exiting && !self.shutdown_sent {
@@ -992,6 +1248,8 @@ impl App for GuiApp {
             Some(ActiveModal::Macro) => self.draw_macro_modal(&ctx),
             None => {}
         }
+
+        self.draw_import_confirm(&ctx);
     }
 }
 
@@ -3242,13 +3500,13 @@ impl GuiApp {
         window_title: Option<&str>,
         pid: u32,
     ) -> String {
-        let candidate = macro_profile_key(normalized_name, window_title, pid);
+        let candidate = instance_profile_key(normalized_name, window_title, pid);
         if !candidate.contains("#pid:") {
             for st in &self.macro_statuses {
                 if st.pid == pid {
                     break;
                 }
-                if macro_profile_key(&st.normalized_name, st.window_title.as_deref(), st.pid)
+                if instance_profile_key(&st.normalized_name, st.window_title.as_deref(), st.pid)
                     == candidate
                 {
                     return format!("{candidate}#pid:{pid}");
@@ -4065,7 +4323,7 @@ fn spawn_worker(
     worker_tx: Sender<WorkerMsg>,
     watch_flag: Arc<AtomicBool>,
     ctx: egui::Context,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut interval = initial_config.gui.watch_interval_secs;
         let mut trim_game = initial_config.trim_game_memory;
@@ -4550,25 +4808,42 @@ fn spawn_worker(
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
 mod gui_state_tests {
     use super::{
-        contain_list_scroll, debounce_elapsed, game_card_layout, macro_modal_ideal_size,
-        macro_profile_key, modal_size, narrow_layout, show_centered_modal, SCROLL_AREA_IDS,
+        civil_from_days, contain_list_scroll, debounce_elapsed, game_card_layout,
+        macro_modal_ideal_size, modal_size, narrow_layout, short_key_fingerprint,
+        show_centered_modal, SCROLL_AREA_IDS,
     };
+    use crate::macros::instance_profile_key;
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
     #[test]
+    fn civil_date_conversion_matches_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn short_key_fingerprint_keeps_short_keys_and_truncates_long_ones() {
+        assert_eq!(short_key_fingerprint(""), "não definida");
+        assert_eq!(short_key_fingerprint("abc123"), "abc123");
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(short_key_fingerprint(long), "abcdefgh…6789");
+    }
+
+    #[test]
     fn macro_profile_key_isolates_windows_and_games() {
-        let win1 = macro_profile_key("mir4g", Some("Mir4G[1]"), 101);
-        let win2 = macro_profile_key("mir4g", Some("Mir4G[2]"), 202);
-        let generic1 = macro_profile_key("mir4g", Some("Mir4G"), 101);
-        let generic2 = macro_profile_key("mir4g", None, 202);
-        let other_game = macro_profile_key("albion-online", None, 303);
+        let win1 = instance_profile_key("mir4g", Some("Mir4G[1]"), 101);
+        let win2 = instance_profile_key("mir4g", Some("Mir4G[2]"), 202);
+        let generic1 = instance_profile_key("mir4g", Some("Mir4G"), 101);
+        let generic2 = instance_profile_key("mir4g", None, 202);
+        let other_game = instance_profile_key("albion-online", None, 303);
 
         assert_eq!(win1, "mir4g::Mir4G[1]");
         assert_eq!(win2, "mir4g::Mir4G[2]");
